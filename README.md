@@ -212,7 +212,8 @@ python3 parse_pdf.py verify --result demo/output/result.json --doc demo/output/p
   | `PDF_SKILL_NO_PYMUPDF` | 禁用 PyMuPDF |
 
 ## 9. 维护信息
-- 版本：parse_pdf.py 1.0.0（`python3 parse_pdf.py --version`），输出 schema 为 `sci-pdf-parse/1.0`。
+- 版本为 parse_pdf.py 1.0.1（`python3 parse_pdf.py --version`）。输出 schema 为 `sci-pdf-parse/1.0`。
+- 1.0.1 在无表线的候选区域中保留与独立正文栏对齐的短句，避免跨栏题注吸收后续正文。Poppler 后端使用 UTF-8 读取词框、传递加密件密码，并对空文本页启用自动 OCR。
 - 单文件实现，Skill 资源只有 4 个 UTF-8 文本文件，符合“≤50 个文件、单文件 ≤500 KB”的约束。
 - 开发自测用过的样本见 SUBMISSION.md：8 篇公开 arXiv 论文，3 个可复现的 LaTeX 合成基准，以及降质扫描件、加密件、行号稿、中文稿等。
 - 想扩展版式规则，可以从 `PDFParser.analyse_page`（逐页流水线）和 `Assembler.classify`（文档级分类）入手。改完后建议依次跑 `selftest`、`parse` 和 `verify`。

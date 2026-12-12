@@ -52,7 +52,7 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SCHEMA = "sci-pdf-parse/1.0"
 COORDS = ("bbox = [x0, y0, x1, y1] in PDF points (1/72 inch), origin = top-left corner of the "
           "page as displayed; page = 1-based physical page index; page_label = printed label if any")
@@ -734,11 +734,14 @@ RE_BBOX_WORD = re.compile(r'<word xMin="([\d.\-]+)" yMin="([\d.\-]+)" xMax="([\d
 
 
 def pdftotext_pages(path, password=None):
-    cmd = ["pdftotext", "-bbox-layout"]
+    cmd = ["pdftotext", "-bbox-layout", "-enc", "UTF-8"]
     if password:
         cmd += ["-upw", password]
     cmd += [path, "-"]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=180).stdout
+    try:
+        out = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=180).stdout
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("pdftotext timed out") from None
     pages = []
     for i, m in enumerate(RE_BBOX_PAGE.finditer(out)):
         pd = PageData(i + 1, float(m.group(1)), float(m.group(2)))
@@ -1592,14 +1595,22 @@ class PDFParser:
         if self.backend == "image":
             return 1
         if self.backend == "pdftotext":
+            cmd = ["pdfinfo"]
+            if self.password:
+                cmd.extend(["-upw", self.password])
             try:
-                out = subprocess.run(["pdfinfo", self.path], capture_output=True, text=True, timeout=30).stdout
-                m = re.search(r"Pages:\s+(\d+)", out)
-                if m:
-                    return int(m.group(1))
-            except Exception:
-                pass
-            return 0
+                info = subprocess.run(cmd + [self.path], capture_output=True, encoding="utf-8",
+                                      errors="replace", timeout=30)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("pdfinfo timed out") from None
+            if info.returncode:
+                if "password" in info.stderr.casefold():
+                    raise PermissionError("PDF password required or incorrect")
+                return 0
+            if re.search(r"^Encrypted:\s+yes\b", info.stdout, re.M | re.I):
+                self.encrypted = True
+            pages = re.search(r"^Pages:\s+(\d+)", info.stdout, re.M)
+            return int(pages[1]) if pages else 0
         if self.backend == "pypdf":
             import pypdf
             return len(pypdf.PdfReader(self.path).pages)
@@ -1783,6 +1794,9 @@ class PDFParser:
             return None
         if self.ocr_mode == "force" or pd.source == "image":
             return "forced" if pd.source != "image" else "image_input"
+        # Text-only backends cannot use image boxes to detect image-only pages.
+        if self.backend in ("pdftotext", "pypdf") and not pd.nchars:
+            return "no_text_layer"
         big_img = any(area(b) >= 0.45 * pd.width * pd.height for b in pd.images)
         if pd.nchars < 25 and (big_img or pd.images):
             return "no_text_layer"
@@ -2219,6 +2233,24 @@ class PDFParser:
             return self.line_is_prose(ls[0], 0.5 * (xr1 - xr0), body)
         return any(self.line_is_prose(l, 0.5 * (xr1 - xr0), body) and l.w >= 0.3 * (xr1 - xr0) for l in ls)
 
+    def band_is_parallel_prose(self, band, pd, body):
+        """Recognize independent short sentences aligned with separate body columns."""
+        if pd.columns < 2 or len(band["lines"]) < 2:
+            return False
+        occupied = set()
+        for line in band["lines"]:
+            if len(line.words) < 6 or not line.text.rstrip().endswith((".", "?", "!", "。", "？", "！")):
+                continue
+            if abs(line.size - body) > 0.15 * body:
+                continue
+            if sum(bool(re.fullmatch(r"[a-z][a-z-]{2,}[,.!?;:]?", word.text, re.I)) for word in line.words) < 4:
+                continue
+            frame = self.frame_for(pd, line.bbox(), pd.frames)
+            if frame and abs(line.x0 - frame[0]) <= 8 and line.w >= 0.65 * (frame[1] - frame[0]):
+                occupied.add(frame)
+        ordered = sorted(occupied)
+        return any(right[0] - left[1] > 6 for left, right in zip(ordered, ordered[1:]))
+
     def grow_table_region(self, pd, cap, direction, xr0, xr1, avoid):
         body = self.body_size
         H = pd.height
@@ -2287,6 +2319,8 @@ class PDFParser:
             if not region and gap > 4.0 * body:
                 break
             if any(self.caption_match(l.text) for l in b["lines"]):
+                break
+            if self.band_is_parallel_prose(b, pd, body):
                 break
             if self.band_is_prose(b, xr0, xr1, body) and (not region or gap > 0.45 * body):
                 break
@@ -3110,17 +3144,18 @@ class PDFParser:
             self.status = "failed"
             self.status_reasons.append("无法打开文件：%r" % (e,))
             return self.finish()
-        self.log("backend=%s, pages=%d" % (self.backend, self.page_count()))
         try:
             self.extract()
         except PermissionError:
             self.status = "failed"
-            self.status_reasons.append("PDF 已加密且需要密码")
+            self.encrypted = True
+            self.status_reasons.append("PDF 已加密且需要密码（未提供或密码错误）；可用 --password 提供")
             return self.finish()
         except Exception as e:
             self.status = "failed"
             self.status_reasons.append("文本提取失败：%r" % (e,))
             return self.finish()
+        self.log("backend=%s, pages=%d" % (self.backend, self.n_total))
         self.run_ocr()
         self.lineno_cols = []
         for pd in self.pages:
